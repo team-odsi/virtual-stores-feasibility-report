@@ -54,6 +54,18 @@ If the GeoZarr community coalesce into a solution, it will need to be be impleme
 * Apply a query engine to Zarr metadata storing many 1-D arrays. This will streamline mosaicking as it avoids a secondary indexing system and potentially avoids fetching overlapping chunks. An early approach to this is [Zarr Data Fusion Search](https://github.com/developmentseed/zarr-datafusion-search).
 * For future missions, investigate the use of [discrete global grid systems](https://ecce.esri.ca/blog/2023/06/24/introduction-to-discrete-global-grid-system-dggs/) so lower level data products enable spatial and temporal alignment that will facilitate data processing and the generation of virtual data cubes.
 
+## Format conversion and fill-value incompatibilities
+
+Virtual stores map metadata from heterogeneous archival formats into the Zarr data model without rewriting the underlying bytes. When source files have already passed through format conversions (for example, NetCDF converted to GeoTIFF via GDAL), subtle metadata discrepancies can break downstream readers or silently corrupt missing-data semantics.
+
+Fill-value handling illustrates the problem well, as documented in [virtual-tiff: Fill Value Handling](https://virtual-tiff.readthedocs.io/en/latest/design/fill-values/):
+
+* **Loss of type information across conversions**: NetCDF stores typed attributes (such as `float32(-9999.0)` for `_FillValue` and `missing_value`), whereas GeoTIFF serializes nodata metadata as ASCII strings across multiple locations — the `GDAL_NODATA` tag (`42113`) and GDAL metadata XML (tag `42112`, including `_FillValue`, `missing_value`, and per-variable prefixed keys such as `swe#_FillValue`).
+* **Two distinct fill-value roles**: Zarr uses a typed, storage-level `fill_value` field on array metadata for uninitialized or missing chunks, whereas CF-aware readers (`xarray`, `rioxarray`) use data-level attributes (`_FillValue`, `missing_value`) to mask missing samples within populated chunks. Passing raw TIFF string attributes straight into Zarr causes decoding failures in `xarray`'s `FillValueCoder` (which expects base64-encoded bytes for floating-point `_FillValue` attributes), leaves Zarr's `fill_value` at a semantically wrong dtype default (such as `0.0`), or triggers conflicting multiple-fill-value warnings.
+* **Validation and dtype edge cases**: String round-trips can introduce precision mismatches or platform-specific NaN/infinity notations, nodata values can fall outside the storage array's dtype range (for example, `-32768` on a `uint8` array), and `xarray`'s `FillValueCoder` does not support structured, compound, or datetime dtypes.
+
+Virtual store parsers therefore need explicit extraction, type casting, consistency checking, and reader-compatible re-encoding rather than naive pass-through of source attributes — and archives produced by multi-step format conversion pipelines should be audited for fill-value and metadata consistency before virtualization.
+
 ## Authentication and credential complexity
 
 Opening a virtual store backed by NASA data currently requires steps beyond standard Earthdata Login, specifically S3 credential configuration and tool-specific API calls to open the store before any data is accessed. Friction exists because virtual stores sit at the intersection of several authentication boundaries: the store itself (which may be in a public or protected S3 bucket), the source data files the store references (which typically require Earthdata Login credentials), and services (which may have their own authentication interfaces).
